@@ -1,5 +1,7 @@
 # git ever
 
+[![Build and test](https://github.com/sansblues/git-ever/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/sansblues/git-ever/actions/workflows/build.yml)
+
 Search every line of code your project has ever had. Like Git's built-in history search, but instant.
 
 Under the hood, it builds an index of your project's history and keeps it up to date.
