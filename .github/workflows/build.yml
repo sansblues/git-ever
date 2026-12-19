@@ -1,0 +1,80 @@
+name: Build and test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, name: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, name: linux-aarch64 }
+          - { os: macos-15, name: macos }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y g++ liblz4-dev zlib1g-dev
+          make LDFLAGS=-static
+      - if: runner.os == 'macOS'
+        run: |
+          git clone -q --depth 1 --branch v1.10.0 https://github.com/lz4/lz4 /tmp/lz4
+          make -C /tmp/lz4/lib liblz4.a CFLAGS="-O3 $BOTH"
+          make CXXFLAGS="-O2 -Wall $BOTH" CPPFLAGS=-I/tmp/lz4/lib LDLIBS="/tmp/lz4/lib/liblz4.a -lz"
+          file git-ever
+        env:
+          BOTH: -arch arm64 -arch x86_64
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+      - run: for seed in 1 2 3; do python3 test/random_compare.py made /tmp/made $seed 4; done
+      - name: Once more with Apple's git
+        if: runner.os == 'macOS'
+        run: PATH="/usr/bin:$PATH" && git version && python3 test/random_compare.py made /tmp/made 4 4
+      - name: The half for Intel chips
+        if: runner.os == 'macOS'
+        run: |
+          mkdir intel && lipo git-ever -thin x86_64 -output intel/git-ever && file intel/git-ever && cd intel
+          for seed in 5 6; do python3 ../test/random_compare.py made /tmp/made $seed 4; done
+      - run: mkdir dist && cp git-ever dist/git-ever-${{ matrix.name }} && cp man/git-ever.1 THIRD-PARTY-LICENSES dist/
+      - name: Try the installer
+        run: |
+          GIT_EVER_URL=file://$PWD/dist sh install.sh
+          PATH="$HOME/.local/bin:$PATH" git ever "git ever"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist
+
+  # The same program on systems with an older git
+  older:
+    needs: build
+    strategy:
+      matrix:
+        image: ["ubuntu:22.04", "debian:12"]
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update && apt-get install -y git python3 curl
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist
+      - run: git version && GIT_EVER_URL=file://$PWD/dist sh install.sh && cp dist/git-ever-linux-x86_64 git-ever && chmod +x git-ever
+      - run: for seed in 4 5; do python3 test/random_compare.py made /tmp/made $seed 4; done
+
+  # A tag such as v1.0.0 publishes the programs that were just tested
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, older]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: gh release create ${{ github.ref_name }} --repo ${{ github.repository }} --title ${{ github.ref_name }} --notes "" git-ever-* git-ever.1 THIRD-PARTY-LICENSES
+        env:
+          GH_TOKEN: ${{ github.token }}
