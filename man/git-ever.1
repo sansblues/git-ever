@@ -1,0 +1,64 @@
+.TH GIT-EVER 1 "" "" "git-ever"
+.SH NAME
+git-ever \- was this ever in your code? Search a project's entire history instantly
+.SH SYNOPSIS
+.B git ever
+[\fIoptions\fR] \fItext\fR
+.SH DESCRIPTION
+Lists every commit that added or removed this exact text, newest first, on any branch or tag.
+Commits that aren't on the current branch are marked.
+.PP
+The first use builds an index in the project's
+.I .git/git-ever
+folder. After that it keeps up with new commits by itself. Delete that folder to remove it.
+.SH OPTIONS
+.TP
+.B \-\-lines
+Also show the files and the exact lines.
+.TP
+.B \-i
+Ignore upper and lower case.
+.TP
+.BI \-\-limit " N"
+Show N commits. Normally 10.
+.TP
+.B \-\-oldest
+Show the oldest commits first.
+.TP
+.BI \-\-path " PATH"
+Only changes in this file or folder. Wildcards work: "*.py".
+.TP
+.BI \-\-after " YYYY-MM-DD"
+Only commits on or after this day.
+.TP
+.BI \-\-before " YYYY-MM-DD"
+Only commits before this day.
+.TP
+.B \-\-
+Put this before a text that starts with two dashes.
+.SH LIMITS
+It finds exact text, one line at a time, not regular expressions.
+.PP
+It doesn't search binary files, stashes, uncommitted changes, changes made only in a merge commit, or commits
+that are no longer on any branch or tag. So finding nothing doesn't prove that a password never leaked.
+.PP
+It needs git 2.34 or newer, and doesn't support partial clones or SHA-256 repositories.
+.PP
+The index takes about 40% of the size of the project's git history.
+.SH UNINSTALL
+Run
+.B rm ~/.local/bin/git-ever ~/.local/share/man/man1/git-ever.1
+and delete the
+.I .git/git-ever
+folder in the projects where you used it.
+.SH EXAMPLES
+.nf
+git ever "parse_config("
+git ever \-\-lines "parse_config("
+git ever \-i password
+git ever \-\-oldest \-\-limit 1 "parse_config("
+git \-C ../other\-project ever TODO
+.fi
+.SH SEE ALSO
+.BR git-log (1),
+option \-S, which finds the same commits without an index.
