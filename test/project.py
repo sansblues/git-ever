@@ -11,7 +11,8 @@ ENVIRONMENT = dict(
     GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com",
     GIT_CONFIG_GLOBAL="/dev/null", GIT_ALLOW_PROTOCOL="file",
 )
-NO_ATTRIBUTES = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # an empty folder, so that git ignores .gitattributes
+# To ignore .gitattributes, like git ever does, git needs an empty folder here. Older versions need GIT_INDEX_FILE.
+NO_ATTRIBUTES = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 ALL = ["HEAD", "--branches", "--remotes", "--tags"]
 
 
@@ -67,7 +68,7 @@ class Project:
         output = subprocess.run(
             ["git", f"--git-dir={folder}", "--bare", "log", *ALL, *options, b"-S" + os.fsencode(text), "--numstat",
              "--no-textconv", "--no-ext-diff", "--no-show-signature", "--no-color", "--date=short-local", "--format=%x01%H %cd"],
-            env=dict(ENVIRONMENT, LC_ALL="C", GIT_ATTR_SOURCE=NO_ATTRIBUTES), capture_output=True, check=True).stdout
+            env=dict(ENVIRONMENT, LC_ALL="C", GIT_ATTR_SOURCE=NO_ATTRIBUTES, GIT_INDEX_FILE="/none"), capture_output=True, check=True).stdout
         commits = []
         for part in output.split(b"\x01")[1:]:
             first, *files = part.split(b"\n")
