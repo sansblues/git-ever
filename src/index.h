@@ -266,7 +266,11 @@ static Index openIndex() {
   mkdir(folder.c_str(), 0755);
   if (chdir(folder.c_str())) stop("Can't write to " + folder);
   setenv("GIT_DIR", folders[0].c_str(), 1);
-  setenv("GIT_ATTR_SOURCE", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", 1);  // an empty folder: no .gitattributes
+
+  // Ignore the project's .gitattributes, which can hide changes. Newer versions of git look for it in an empty folder
+  // instead, and older ones in a list of files that doesn't exist.
+  setenv("GIT_ATTR_SOURCE", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", 1);
+  setenv("GIT_INDEX_FILE", "none", 1);
 
   vector<string> newest = gitLines("rev-list --no-walk=unsorted HEAD --branches --remotes --tags 2>/dev/null");
   if (newest.empty()) stop("This branch has no commits yet.");

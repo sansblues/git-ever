@@ -60,9 +60,8 @@ void readChanges(const vector<string>& commits, OnFile onFile, OnLine onLine) {
     if (name == "/dev/null") return string();
     return name[0] == '"' ? '"' + name.substr(3) : name.substr(2);
   };
-  // --bare: older versions of git would otherwise use the project's .gitattributes, which can hide changes.
   bool succeeded = git(
-      "--bare diff-tree --stdin --root --always -r -p -U0 -M -l1000", input, [&](const string& line) {
+      "diff-tree --stdin --root --always -r -p -U0 -M -l1000", input, [&](const string& line) {
         if (removed && line[0] == '-') {
           removed--;
           onLine('-', line.substr(1));
