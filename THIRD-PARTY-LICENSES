@@ -29,6 +29,5 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-zlib (https://zlib.net): zlib License
 GNU C Library (https://sourceware.org/glibc): LGPL-2.1-or-later. To use another version, build git-ever from source with "make".
 GCC runtime library (https://gcc.gnu.org): GPL-3.0 with the GCC Runtime Library Exception

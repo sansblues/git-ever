@@ -28,12 +28,6 @@ Show the oldest commits first.
 .BI \-\-path " PATH"
 Only changes in this file or folder. Wildcards work: "*.py".
 .TP
-.BI \-\-after " YYYY-MM-DD"
-Only commits on or after this day.
-.TP
-.BI \-\-before " YYYY-MM-DD"
-Only commits before this day.
-.TP
 .B \-\-
 Put this before a text that starts with two dashes.
 .SH LIMITS
@@ -44,7 +38,7 @@ that are no longer on any branch or tag. So finding nothing doesn't prove that a
 .PP
 It needs git 2.34 or newer, and doesn't support partial clones or SHA-256 repositories.
 .PP
-The index takes about 40% of the size of the project's git history.
+The index takes about half the size of the project's git history.
 .SH UNINSTALL
 Run
 .B rm ~/.local/bin/git-ever ~/.local/share/man/man1/git-ever.1

@@ -1,185 +1,209 @@
-// git ever: was this ever in your code? Instantly finds every commit that added or removed a piece of text.
-#include "index.h"
-#include <ctime>
+// git ever: lists every commit that added or removed a piece of text.
+#include "search.h"
 #include <fnmatch.h>
-static const char*HELP=
-    R"(git ever "text"    list every commit that added or removed this exact text
+
+static const char* const HELP = R"(git ever "text"    list every commit that added or removed this exact text
 
 Options:
-  --lines               also show the files and the exact lines
-  -i                    ignore upper and lower case
-  --limit N             show N commits (normally 10)
-  --oldest              show the oldest first
-  --path PATH           only this file or folder; wildcards work: "*.py"
-  --after YYYY-MM-DD    only commits on or after this day
-  --before YYYY-MM-DD   only commits before this day
+  --lines        also show the files and the exact lines
+  --path PATH    only this file or folder; wildcards work: "*.py"
+  -i             ignore upper and lower case
+  --limit N      show N commits (normally 10)
+  --oldest       show the oldest first
 
 Put -- before text that starts with two dashes: git ever -- "--verbose"
 
 Not searched: binary files, stashes, uncommitted changes, changes made only in
 a merge commit, and commits that are no longer on any branch or tag.
 )";
-// Text that is safe to print in a terminal: no control characters, valid UTF-8.
-static string clean(const string&s){
-  string o;
-  for (size_t i=0;i<s.size();){
-    u8 c=s[i],d=i+1<s.size()?s[i+1]:0;
-    size_t l=c<0x80?1:c>=0xC2&&c<0xE0?2:c>=0xE0&&c<0xF0?3:c>=0xF0&&c<0xF5?4:0;
-    bool ok=l&&i+l<=s.size();
-    for (size_t k=1;ok&&k<l;k++) ok=((u8)s[i+k]&0xC0)==0x80;
-    if (ok) ok=!(c==0xE0&&d<0xA0)&&!(c==0xED&&d>=0xA0)&&!(c==0xF0&&d<0x90)&&!(c==0xF4&&d>=0x90);
-    if (!ok){ o+="\uFFFD"; i++; continue; }
-    if (c=='\t') o+="    ";
-    else if (c<32||c==127||(c==0xC2&&d<0xA0)) o+='?';
-    else o.append(s,i,l);
-    i+=l;
-  }
-  return o;
-}
-static string day(u32 t){
-  time_t x=t;
-  tm g;
-  localtime_r(&x,&g);
-  char b[16];
-  strftime(b,16,"%Y-%m-%d",&g);
-  return b;
-}
-static u32 parseDay(const string&s){
-  tm g{};
-  char*e=strptime(s.c_str(),"%Y-%m-%d",&g);
-  if (!e||*e) say("Write dates as YYYY-MM-DD, for example 2019-11-13.");
-  g.tm_isdst=-1;
-  return (u32)max<time_t>(0,mktime(&g));
-}
-// A path as typed, seen from the current folder -> seen from the top of the project ("" is everything).
-static string fromTop(const string&typed){
-  vector<string> v;
-  string all=line(run("rev-parse --show-prefix"))+typed+"/",part;
-  for (char c:all){
-    if (c!='/'){ part+=c; continue; }
-    if (part==".."){
-      if (v.empty()) say("That path is outside this project.");
-      v.pop_back();
-    } else if (part.size()&&part!=".") v.push_back(part);
-    part="";
-  }
-  string r;
-  for (auto&p:v) r+=(r.size()?"/":"")+p;
-  return r;
-}
-static const char*s(size_t n){ return n==1?"":"s"; }
-static size_t letters(const string&t){ return count_if(t.begin(),t.end(),[](char c){ return (c&0xC0)!=0x80; }); }
-static string commas(size_t n){
-  string t=to_string(n);
-  for (int i=(int)t.size()-3;i>0;i-=3) t.insert(i,",");
-  return t;
+
+[[noreturn]] static void showHelp() {
+  fputs(HELP, stdout);
+  exit(0);
 }
 
-// Keep only changes in files under `p`.
-static void onlyPath(const Index&x,Found&F,const string&p){
-  bool wild=p.find_first_of("*?[")!=string::npos;
-  map<u32,int> net;
-  vector<Hit> keep;
-  for (size_t i=0,j;i<F.hits.size();i=j){
-    u64 doc=F.hits[i].doc;
-    int t=0;
-    for (j=i;j<F.hits.size()&&F.hits[j].doc==doc;j++) t+=F.hits[j].d;
-    string f=x.path(doc);
-    if (f!=p&&!f.starts_with(p+"/")&&!(wild&&!fnmatch(p.c_str(),f.c_str(),0))) continue;
-    net[x.e.commitOf(doc)]+=t;
-    keep.insert(keep.end(),F.hits.begin()+i,F.hits.begin()+j);
+struct Options {
+  string text, path;
+  bool lines = false, ignoreCase = false, oldest = false;
+  size_t limit = 10;
+};
+
+static Options readOptions(int count, char** values) {
+  Options options;
+  vector<string> texts;
+  bool onlyText = false;
+  for (int i = 1; i < count; i++) {
+    string option = values[i];
+    auto next = [&] {
+      if (++i == count) stop(option + " needs a value.");
+      return string(values[i]);
+    };
+    bool isOption = option.starts_with("--") || option == "-i" || option == "-h";
+    if (onlyText || !isOption) texts.push_back(option);
+    else if (option == "--") onlyText = true;
+    else if (option == "--lines") options.lines = true;
+    else if (option == "--path") options.path = next();
+    else if (option == "-i") options.ignoreCase = true;
+    else if (option == "--limit") options.limit = max(0l, atol(next().c_str()));
+    else if (option == "--oldest") options.oldest = true;
+    else if (option == "-h" || option == "--help") showHelp();
+    else stop("Unknown option " + option + ". See: git ever -h");
   }
-  F.hits=keep;
-  F.ids.clear();
-  F.net.clear();
-  for (auto&[c,n]:net){ F.ids.push_back(c); F.net.push_back(n); }
+  if (texts.empty()) showHelp();
+  if (options.limit == 0) stop("--limit needs a number, for example: --limit 100");
+  if (texts.size() > 1) stop("Give one piece of text. Put it in quotes if it contains spaces.");
+  options.text = texts[0];
+  if (options.text.empty() || options.text.find('\n') != string::npos)
+    stop("Give one line of text to search for. For longer code, use its most distinctive line.");
+  return options;
 }
 
-int main(int c,char**v){
-  string text,path;
-  bool has=false,raw=false,oldest=false,anyCase=false,lines=false,opts=false;
-  size_t limit=10;
-  u32 after=0,before=~0u;
-  for (int i=1;i<c;i++){
-    string a=v[i];
-    auto val=[&]{ if (i+1>=c) say(a+" needs a value."); return string(v[++i]); };
-    if (raw||a.size()<2||a[0]!='-'||(a[1]!='-'&&a!="-h"&&a!="-i")){
-      if (has) say("Give one piece of text. Put it in quotes if it contains spaces.");
-      text=a;
-      has=true;
-    } else if (a=="--") raw=true;
-    else if (a=="-h"||a=="--help"){
-      fputs(HELP,stdout);
-      return 0;
-    } else {
-      opts=true;
-      if (a=="--limit") limit=max(1l,min(10000000l,atol(val().c_str())));
-      else if (a=="--oldest") oldest=true;
-      else if (a=="--lines") lines=true;
-      else if (a=="-i") anyCase=true;
-      else if (a=="--path") path=val();
-      else if (a=="--after") after=parseDay(val());
-      else if (a=="--before") before=parseDay(val());
-      else say("Unknown option "+a+". See: git ever -h");
-    }
+// Turns a path as typed, seen from the current folder, into one seen from the top of the project.
+static string fromTop(const string& typed) {
+  vector<string> prefix = gitLines("rev-parse --show-prefix 2>/dev/null"), parts;
+  istringstream path((prefix.empty() ? "" : prefix[0]) + typed);
+  for (string part; getline(path, part, '/');) {
+    if (part == ".." && parts.empty()) stop("That path is outside this project.");
+    if (part == "..") parts.pop_back();
+    else if (!part.empty() && part != ".") parts.push_back(part);
   }
-  if (!has){
-    if (opts) say("Those options need a text to search for. See: git ever -h");
-    fputs(HELP,stdout);
+  string result;
+  for (auto& part : parts) result += (result.empty() ? "" : "/") + part;
+  return result;
+}
+
+// Makes text safe to print: control characters could change colors or move the cursor.
+static string printable(const string& text) {
+  string result;
+  for (size_t i = 0; i < text.size(); i++) {
+    unsigned char c = text[i], next = i + 1 < text.size() ? text[i + 1] : 0;
+    if (c == '\t') result += "    ";
+    else if (c < 32 || c == 127) result += '?';
+    else if (c == 0xC2 && next < 0xA0) result += '?', i++;  // the control characters U+0080 to U+009F
+    else result += text[i];
+  }
+  return result;
+}
+
+static string paint(const char* color, const string& text) {
+  static const bool colors = isatty(1) && !getenv("NO_COLOR");
+  return colors ? string("\033[") + color + "m" + text + "\033[0m" : text;
+}
+
+static string withCommas(size_t number) {
+  string text = to_string(number);
+  for (int i = int(text.size()) - 3; i > 0; i -= 3) text.insert(i, ",");
+  return text;
+}
+
+struct Row { string id, date, author, title; };
+
+static vector<Row> readRows(const vector<string>& commits) {
+  string input;
+  for (auto& commit : commits) input += commit + "\n";
+  vector<Row> rows;
+  git("log --no-walk=unsorted --stdin --no-show-signature --no-color --encoding=UTF-8 --date=short-local "
+      "--format=%h%x1f%cd%x1f%an%x1f%s", input, [&](const string& line) {
+    Row row;
+    istringstream fields(line);
+    for (string* field : {&row.id, &row.date, &row.author, &row.title}) getline(fields, *field, '\x1f');
+    row.author = printable(row.author);
+    row.title = printable(row.title);
+    rows.push_back(row);
+  });
+  if (rows.size() != commits.size()) stop("git couldn't show the commits.");
+  return rows;
+}
+
+// The part of a long line around the text.
+static string shorten(const string& line, size_t at, size_t length) {
+  size_t start = at > 100 ? at - 60 : 0, end = min(line.size(), max(start + 240, at + length + 40));
+  while (start > 0 && start < at && (line[start] & 0xC0) == 0x80) start++;  // don't cut a character in half
+  while (end < line.size() && (line[end] & 0xC0) == 0x80) end++;
+  return (start ? "…" : "") + line.substr(start, end - start) + (end < line.size() ? "…" : "");
+}
+
+// For every commit, the files and lines to show below it.
+static vector<string> readLines(const vector<string>& commits, const Options& options,
+                                const function<bool(const string&)>& wanted) {
+  vector<string> result(commits.size());
+  string text = options.ignoreCase ? lower(options.text) : options.text, path, lines;
+  size_t commit = 0;
+  long change = 0;
+  auto finishFile = [&] {
+    if (change && wanted(path)) result[commit] += "  " + printable(path) + "\n" + lines;
+    lines.clear();
+    change = 0;
+  };
+  readChanges(
+      commits,
+      [&](size_t newCommit, const string& newPath) {
+        finishFile();
+        commit = newCommit;
+        path = newPath;
+      },
+      [&](char sign, const string& line) {
+        string searched = options.ignoreCase ? lower(line) : line;
+        size_t at = searched.find(text);
+        if (at == string::npos) return;
+        change += (sign == '+' ? 1 : -1) * countText(searched, text);
+        size_t indent = line.find_first_not_of(" \t");
+        indent = min(indent, at);
+        string shown = printable(shorten(line.substr(indent), at - indent, text.size()));
+        lines += "    " + paint(sign == '+' ? "32" : "31", string(1, sign) + " " + shown) + "\n";
+      });
+  finishFile();
+  return result;
+}
+
+static size_t letters(const string& text) {
+  return count_if(text.begin(), text.end(), [](char c) { return (c & 0xC0) != 0x80; });
+}
+
+int main(int count, char** values) {
+  Options options = readOptions(count, values);
+  string path = options.path.empty() ? "" : fromTop(options.path);
+  auto wanted = [&](const string& file) {
+    return path.empty() || file == path || file.starts_with(path + "/") || !fnmatch(path.c_str(), file.c_str(), 0);
+  };
+
+  Index index = openIndex();
+  vector<Match> matches = search(index, options.text, options.ignoreCase, wanted);
+  if (matches.empty()) {
+    string where = path.empty() ? "" : " under " + path;
+    puts(("No commit added or removed this text" + where + "." +
+          (options.ignoreCase ? "" : " To ignore upper and lower case, add -i")).c_str());
     return 0;
   }
-  if (text.empty()||text.find('\n')!=string::npos)
-    say("Give one line of text to search for. For longer code, use its most distinctive line.");
-  if (path.size()) path=fromTop(path);
-  auto x=openIndex();
-  Found F=x->e.search(text,anyCase);
-  if (path.size()) onlyPath(*x,F,path);  // positions, newest first
-  vector<u32> all;
-  for (u32 p:F.ids) if (x->date[p]>=after&&x->date[p]<before) all.push_back(p);
-  string where=string(after||before!=~0u?" in that period":"")+(path.size()?" under "+clean(path):"");
-  if (all.empty()){
-    printf("No commit added or removed this %stext%s.%s\n",anyCase?"":"exact ",where.c_str(),anyCase?""
-        :" To ignore upper and lower case, add -i");
-    return 0;
+
+  size_t total = matches.size();
+  if (options.oldest) reverse(matches.begin(), matches.end());
+  matches.resize(min(total, options.limit));
+  vector<string> commits, lines;
+  for (auto& match : matches) commits.push_back(index.commits[match.commit].name());
+  vector<Row> rows = readRows(commits);
+  if (options.lines) lines = readLines(commits, options, wanted);
+
+  size_t idWidth = 0, authorWidth = 0;
+  for (auto& row : rows) {
+    idWidth = max(idWidth, row.id.size());
+    authorWidth = max(authorWidth, min<size_t>(20, letters(row.author)));
   }
-  vector<u32> shown(all.begin(),all.begin()+min(limit,all.size()));
-  if (oldest) shown.assign(all.rbegin(),all.rbegin()+min(limit,all.size()));
-  bool color=isatty(1)&&!getenv("NO_COLOR");
-  auto paint=[&](const char*code,const string&t){ return color?string("\033[")+code+"m"+t+"\033[0m":t; };
-  auto who=x->details(shown);
-  for (auto&w:who){ w.author=clean(w.author); w.title=clean(w.title); }
-  size_t idWidth=0,nameWidth=0;
-  for (auto&w:who){
-    idWidth=max(idWidth,w.id.size());
-    nameWidth=max(nameWidth,min<size_t>(20,letters(w.author)));
+  for (size_t i = 0; i < rows.size(); i++) {
+    Row& row = rows[i];
+    long change = matches[i].change;
+    string what = change > 0 ? paint("32", "added  ") : change < 0 ? paint("31", "removed") : paint("2", "moved  ");
+    string idSpace(idWidth - row.id.size() + 2, ' ');
+    string authorSpace(authorWidth - min(authorWidth, letters(row.author)) + 2, ' ');
+    string note = index.commits[matches[i].commit].onThisBranch ? "" : " (not on this branch)";
+    if (options.lines && i) puts("");
+    puts((paint("33", row.id) + idSpace + row.date + "  " + what + "  " + row.author + authorSpace +
+          paint("1", row.title) + note).c_str());
+    if (options.lines) fputs(lines[i].c_str(), stdout);
   }
-  vector<Change> C;
-  if (lines) C=x->changes(text,anyCase,F,shown);
-  for (size_t i=0;i<shown.size();i++){
-    u32 p=shown[i];
-    auto&w=who[i];
-    int n=F.net[lower_bound(F.ids.begin(),F.ids.end(),p)-F.ids.begin()];
-    string row=paint("33",w.id)+string(idWidth-w.id.size()+2,' ')+day(x->date[p])+"  "
-        +paint(n>0?"32":n<0?"31":"2",n>0?"added  ":n<0?"removed":"moved  ")+"  "+w.author
-        +string(nameWidth-min(nameWidth,letters(w.author))+2,' ')+paint("1",w.title)
-        +(x->other[p]?" (not on this branch)":"");
-    printf("%s%s\n",lines&&i?"\n":"",row.c_str());
-    if (!lines) continue;
-    for (auto&f:C[i].file){
-      printf("  %s\n",clean(f.path).c_str());
-      for (auto&l:f.lines){
-        size_t a=min(l.text.find_first_not_of(" \t"),l.text.size());
-        puts(("    "+paint(l.add?"32":"31",(l.add?"+ ":"- ")+clean(l.text.substr(a)))).c_str());
-      }
-      if (f.n>f.lines.size())
-        printf("    and %zu more matching line%s\n",f.n-f.lines.size(),s(f.n-f.lines.size()));
-    }
-    if (C[i].files>C[i].file.size())
-      printf("  and %zu more file%s\n",C[i].files-C[i].file.size(),s(C[i].files-C[i].file.size()));
-  }
-  if (all.size()>shown.size()){  // not part of the list, so it stays out of pipes
+  if (total > rows.size()) {  // not part of the list, so it stays out of pipes
     fflush(stdout);
-    fprintf(stderr,"\nShowing the %s %s of %s. To see more, use --limit\n",oldest?"oldest":"newest",
-        commas(shown.size()).c_str(),commas(all.size()).c_str());
+    fprintf(stderr, "\nShowing the %s %s of %s. To see more, use --limit\n", options.oldest ? "oldest" : "newest",
+            withCommas(rows.size()).c_str(), withCommas(total).c_str());
   }
 }

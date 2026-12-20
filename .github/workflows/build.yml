@@ -16,26 +16,27 @@ jobs:
       - uses: actions/checkout@v4
       - if: runner.os == 'Linux'
         run: |
-          sudo apt-get update && sudo apt-get install -y g++ liblz4-dev zlib1g-dev
+          sudo apt-get update && sudo apt-get install -y g++ liblz4-dev
           make LDFLAGS=-static
       - if: runner.os == 'macOS'
         run: |
           git clone -q --depth 1 --branch v1.10.0 https://github.com/lz4/lz4 /tmp/lz4
           make -C /tmp/lz4/lib liblz4.a CFLAGS="-O3 $BOTH"
-          make CXXFLAGS="-O2 -Wall $BOTH" CPPFLAGS=-I/tmp/lz4/lib LDLIBS="/tmp/lz4/lib/liblz4.a -lz"
+          make CXXFLAGS="-O2 -Wall $BOTH" CPPFLAGS=-I/tmp/lz4/lib LDLIBS=/tmp/lz4/lib/liblz4.a
           file git-ever
         env:
           BOTH: -arch arm64 -arch x86_64
           MACOSX_DEPLOYMENT_TARGET: "13.0"
-      - run: for seed in 1 2 3; do python3 test/random_compare.py made /tmp/made $seed 4; done
+      - run: python3 test/special_cases.py /tmp/special
+      - run: for seed in 1 2 3; do python3 test/random_history.py /tmp/random $seed; done
       - name: Once more with Apple's git
         if: runner.os == 'macOS'
-        run: PATH="/usr/bin:$PATH" && git version && python3 test/random_compare.py made /tmp/made 4 4
+        run: PATH="/usr/bin:$PATH" && git version && python3 test/special_cases.py /tmp/special && python3 test/random_history.py /tmp/random 4
       - name: The half for Intel chips
         if: runner.os == 'macOS'
         run: |
           mkdir intel && lipo git-ever -thin x86_64 -output intel/git-ever && file intel/git-ever && cd intel
-          for seed in 5 6; do python3 ../test/random_compare.py made /tmp/made $seed 4; done
+          for seed in 5 6; do python3 ../test/random_history.py /tmp/random $seed; done
       - run: mkdir dist && cp git-ever dist/git-ever-${{ matrix.name }} && cp man/git-ever.1 THIRD-PARTY-LICENSES dist/
       - name: Try the installer
         run: |
@@ -62,7 +63,8 @@ jobs:
           name: linux-x86_64
           path: dist
       - run: git version && GIT_EVER_URL=file://$PWD/dist sh install.sh && cp dist/git-ever-linux-x86_64 git-ever && chmod +x git-ever
-      - run: for seed in 4 5; do python3 test/random_compare.py made /tmp/made $seed 4; done
+      - run: python3 test/special_cases.py /tmp/special
+      - run: for seed in 4 5; do python3 test/random_history.py /tmp/random $seed; done
 
   # A tag such as v1.0.0 publishes the programs that were just tested
   release:

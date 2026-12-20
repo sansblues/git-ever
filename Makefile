@@ -1,5 +1,5 @@
-CXXFLAGS ?= -O2 -Wall -Wno-misleading-indentation
-LDLIBS ?= -llz4 -lz
+CXXFLAGS ?= -O2 -Wall
+LDLIBS ?= -llz4
 PREFIX ?= $(HOME)/.local
 
 git-ever: $(wildcard src/*)

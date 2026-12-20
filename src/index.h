@@ -1,137 +1,295 @@
-// The opened index of a project.
+// Opens the index of a project, and first brings it up to date with all branches and tags.
+//
+// The index is the folder .git/git-ever:
+//   state       what the index contains. It is replaced last, so an interrupted update leaves no trace.
+//   commits-*   all commits in the index. Their position in this list is their number.
+//   parents-*   which commits they are based on
+//   segment-*   the lines they changed
+//   lock        held while the index is being updated or opened
 #pragma once
-#include "store.h"
+#include "segment.h"
+#include <atomic>
+#include <dirent.h>
+#include <map>
 #include <memory>
-struct Line{ bool add; string text; };
-struct File{ string path; size_t n=0; vector<Line> lines; };
-struct Details{ string id,author,title; };
-struct Change{ size_t files=0; vector<File> file; };  // a listed commit with its first matching lines
+#include <mutex>
+#include <set>
+#include <span>
+#include <sstream>
+#include <sys/file.h>
+#include <thread>
+#include <unordered_map>
 
-struct Index{
-  Engine e;
-  vector<u32> date;
-  vector<bool> other;  // not on the current branch
-  mutable mutex mu;
-  mutable map<u32,pair<string,vector<u32>>> paths;
-  Index()=default;
-  Index(const Index&)=delete;
-  ~Index(){
-    e.seg.push_back(e.cm);
-    for (auto&m:e.seg) if (m.p) munmap((void*)m.p,m.n);
-  }
-  string path(u64 doc)const{
-    lock_guard<mutex> l(mu);
-    u32 g=doc>>32;
-    auto it=paths.find(g);
-    if (it==paths.end()){
-      auto&h=e.hdr(g);
-      string r(h.pathRaw,0);
-      uLongf n=h.pathRaw;
-      if (uncompress((u8*)r.data(),&n,e.seg[g].p+h.offPath,h.pathZ)!=Z_OK) die("paths");
-      vector<u32> o{0};
-      for (u32 i=0;i<r.size();i++) if (r[i]=='\n') o.push_back(i+1);
-      it=paths.emplace(g,make_pair(std::move(r),std::move(o))).first;
-    }
-    auto&[r,o]=it->second;
-    u32 d=(u32)doc;
-    string s=r.substr(o[d],o[d+1]-o[d]-1);
-    size_t n=s.size();  // "a/x b/x", or "a/old b/new" after a rename
-    if (n%2&&s[n/2]==' '&&s.compare(2,n/2-2,s,n/2+3,string::npos)==0) return s.substr(2,n/2-2);
-    size_t b=s.rfind(" b/");
-    return b==string::npos?s:s.substr(b+3);
-  }
-  vector<Details> details(const vector<u32>&pos)const{
-    map<string,Details> known;
-    for (size_t i=0;i<pos.size();i+=500){
-      string list;
-      for (size_t k=i;k<min(pos.size(),i+500);k++) list+=" "+e.hash(pos[k]);
-      string o=run("log --no-walk=unsorted --format=%H%x1f%h%x1f%an%x1f%s"+list);
-      for (size_t p=0;p<o.size();){
-        size_t z=min(o.find('\n',p),o.size());
-        string s=o.substr(p,z-p);
-        size_t a=s.find('\x1f'),b=s.find('\x1f',a+1),c=s.find('\x1f',b+1);
-        known[s.substr(0,a)]={s.substr(a+1,b-a-1),s.substr(b+1,c-b-1),s.substr(c+1)};
-        p=z+1;
-      }
-    }
-    vector<Details> r;
-    for (u32 i:pos) r.push_back(known[e.hash(i)]);
-    return r;
-  }
-  vector<Change> changes(string text,bool anyCase,const Found&F,const vector<u32>&pos)const{
-    if (anyCase) text=lower(text);
-    map<u32,map<u64,vector<u32>>> by;
-    {
-      vector<bool> want(e.nc);
-      for (u32 x:pos) want[x]=true;
-      for (auto&h:F.hits){
-        u32 c=e.commitOf(h.doc);
-        if (want[c]) by[c][h.doc].push_back(h.job);
-      }
-    }
-    vector<Change> r(pos.size());
-    e.pool(pos.size(),4,[&](size_t i){
-      auto&docs=by.at(pos[i]);
-      auto&C=r[i];
-      C.files=docs.size();
-      for (auto&[doc,jobs]:docs){
-        if (C.file.size()==3) break;
-        File f;
-        f.path=path(doc);
-        for (u32 j:jobs){
-          const u8*last=0;
-          e.matches(F.jobs[j],text,anyCase,[&,d=doc](u64 in,u8 sign,const u8*x,const u8*b,const u8*end){
-            if (in!=d) return;
-            const u8*l=x;  // start of the line
-            while (l>b&&l[-1]!='\n') l--;
-            if (l==last) return;
-            last=l;
-            if (++f.n>4) return;
-            auto*z=(const u8*)memchr(x,'\n',end-x);
-            if (!z) z=end;
-            const u8*a=l;
-            if (x-l>110){ a=x-60; while (a<x&&(*a&0xC0)==0x80) a++; }  // long line: show the part around the match
-            size_t n=min<size_t>(z-a,max<size_t>(240,x-a+text.size()+40));
-            f.lines.push_back({sign==1,(a!=l?"…":"")+string((const char*)a,n)+(a+n<z?"…":"")});
-          });
-        }
-        C.file.push_back(std::move(f));
-      }
-    });
-    return r;
-  }
+static const char* const FORMAT = "git-ever-5";  // change this when the files change, and every index is built again
+
+struct Commit {
+  char id[40];
+  int64_t time;
+  bool reachable;     // from any branch or tag. Commits can disappear, for example after a rebase.
+  bool onThisBranch;
+  string name() const { return string(id, 40); }
 };
 
-static shared_ptr<Index> openIndex(){
-  auto x=make_shared<Index>();
-  int rc;
-  string m=run("rev-parse --path-format=absolute --git-common-dir 2>&1",&rc);
-  if (rc)
-    say(m.find("not a git repository")!=string::npos
-        ?"This folder isn't a git project. Go to one first, then try again.":"git can't open this project:\n"
-        +m);
-  string gd=line(m);
-  Want w=wanted();
-  if (w.tip.empty()) say("This project has no commits yet.");
-  string d=gd+"/git-ever";
-  mkdir(d.c_str(),0755);
-  int lock=open((d+"/lock").c_str(),O_CREAT|O_RDWR|O_CLOEXEC,0644);
-  if (lock<0) say("Can't write to "+d);
-  update(d,w,lock);
-  flock(lock,LOCK_SH);
-  State s=rdState(d);
-  x->e.loadList(d,s.segs,s.n);
-  Order O=order(d,s,w);
-  auto&rank=O.rank;
-  flock(lock,LOCK_UN);
-  close(lock);
-  x->e.setOrder(rank);
-  x->date.resize(x->e.nc);
-  x->other.resize(x->e.nc);
-  for (u32 i=0;i<rank.size();i++)
-    if (rank[i]!=~0u){ x->date[rank[i]]=O.date[i]; x->other[rank[i]]=O.other[i]; }
-  string top=line(run("rev-parse --show-toplevel 2>/dev/null"));
-  if (top.empty()) top=gd;
-  (void)!chdir(top.c_str());  // the folder we started in may not exist on another branch
-  return x;
+struct Parent { uint32_t child, parent; };  // the numbers of both commits
+
+struct State {
+  string view, head;
+  int updates = 0;
+  size_t commits = 0, parents = 0;  // how many
+  set<string> tips;  // the newest commit of every branch and tag
+  map<string, size_t> segments;  // name and size
+};
+
+struct Index {
+  span<const Commit> commits;
+  span<const Parent> parents;
+  vector<Segment> segments;
+};
+
+// Calls work(0), work(1), ... work(count - 1) on several threads at once.
+static const size_t THREADS = max(1u, thread::hardware_concurrency() * 3 / 4);
+template <class Work>
+void parallel(size_t count, Work work) {
+  atomic<size_t> next{0};
+  vector<thread> threads;
+  for (size_t i = 0; i < min(count, THREADS); i++)
+    threads.emplace_back([&] {
+      for (size_t n; (n = next++) < count;) work(n);
+    });
+  for (auto& t : threads) t.join();
+}
+
+static string readFile(const string& name) {
+  string content;
+  if (FILE* file = fopen(name.c_str(), "rb")) {
+    char part[65536];
+    for (size_t n; (n = fread(part, 1, sizeof part, file)) > 0;) content.append(part, n);
+    fclose(file);
+  }
+  return content;
+}
+
+static State readState() {
+  State state;
+  string content = readFile("state"), key, value;
+  if (!content.starts_with(FORMAT) || !content.ends_with("end\n")) return state;
+  istringstream in(content.substr(strlen(FORMAT)));
+  while (in >> key >> value) {
+    if (key == "view") state.view = value;
+    if (key == "head") state.head = value;
+    if (key == "updates") state.updates = stoi(value);
+    if (key == "commits") state.commits = stoul(value);
+    if (key == "parents") state.parents = stoul(value);
+    if (key == "tip") state.tips.insert(value);
+    if (key == "segment") in >> state.segments[value];
+  }
+  return state;
+}
+
+static void writeState(const State& state) {
+  ostringstream out;
+  out << FORMAT << "\nview " << state.view << "\nhead " << state.head << "\nupdates " << state.updates
+      << "\ncommits " << state.commits << "\nparents " << state.parents << "\n";
+  for (auto& tip : state.tips) out << "tip " << tip << "\n";
+  for (auto& [name, size] : state.segments) out << "segment " << name << " " << size << "\n";
+  out << "end\n";
+  writeFile("state", out.str());
+}
+
+static string commitsFile(const State& state) { return "commits-" + to_string(state.updates); }
+static string parentsFile(const State& state) { return "parents-" + to_string(state.updates); }
+
+template <class Item>
+static bool load(const string& name, size_t count, span<const Item>& items) {
+  if (count == 0) return true;
+  const char* content = openFile(name, count * sizeof(Item));
+  if (content) items = {(const Item*)content, count};
+  return content;
+}
+
+template <class Item>
+static void save(const string& name, const vector<Item>& items) {
+  writeFile(name, string((const char*)items.data(), items.size() * sizeof(Item)));
+}
+
+// Returns false if something is missing.
+static bool load(const State& state, Index& index) {
+  if (state.updates == 0) return false;
+  index = Index();
+  bool complete = load(commitsFile(state), state.commits, index.commits) &&
+                  load(parentsFile(state), state.parents, index.parents);
+  for (auto& [name, size] : state.segments) complete = complete && index.segments.emplace_back().open(name, size);
+  return complete;
+}
+
+// Deletes everything that doesn't belong to this state.
+static void cleanUp(const State& state) {
+  vector<string> old;
+  DIR* folder = opendir(".");
+  while (dirent* entry = readdir(folder)) {
+    string name = entry->d_name;
+    set<string> needed{".", "..", "lock", "state", commitsFile(state), parentsFile(state)};
+    if (!needed.count(name) && !state.segments.count(name)) old.push_back(name);
+  }
+  closedir(folder);
+  for (auto& name : old) unlink(name.c_str());
+}
+
+// Adds the commits that aren't in the index yet, and marks which ones can be reached. Parents always have a lower number
+// than their children.
+static void addCommits(vector<Commit>& commits, vector<Parent>& parents, const set<string>& oldTips, const string& head,
+                       const set<string>& tips) {
+  vector<string> lines;
+  auto list = [&](const set<string>& known) {
+    string input;
+    for (auto& tip : tips) input += tip + "\n";
+    for (auto& tip : known) input += "^" + tip + "\n";
+    lines.clear();
+    return git("rev-list --topo-order --parents --timestamp --stdin 2>/dev/null", input,
+               [&](const string& line) { lines.push_back(line); });
+  };
+  // Listing only the new commits fails if git has deleted some of the old ones.
+  if (!list(oldTips) && !list({})) stop("git couldn't list the commits.");
+
+  unordered_map<string, uint32_t> numbers;
+  for (auto& commit : commits) numbers.emplace(commit.name(), numbers.size());
+  auto numberOf = [&](const string& id) {
+    auto found = numbers.find(id);
+    if (found == numbers.end()) stop("Some commits of this project are missing. To check it, run: git fsck");
+    return found->second;
+  };
+  for (size_t i = lines.size(); i-- > 0;) {  // git lists children first
+    istringstream line(lines[i]);            // time, commit, parents
+    Commit commit{};
+    string id, parent;
+    line >> commit.time >> id;
+    uint32_t number = commits.size();
+    if (!numbers.emplace(id, number).second) continue;
+    memcpy(commit.id, id.data(), 40);
+    commits.push_back(commit);
+    while (line >> parent) parents.push_back({number, numberOf(parent)});
+  }
+
+  for (auto& commit : commits) commit.reachable = commit.onThisBranch = false;
+  for (auto& tip : tips) commits[numberOf(tip)].reachable = true;
+  commits[numberOf(head)].onThisBranch = true;
+  for (size_t i = parents.size(); i-- > 0;) {
+    const Commit& child = commits[parents[i].child];
+    Commit& parent = commits[parents[i].parent];
+    parent.reachable |= child.reachable;
+    parent.onThisBranch |= child.onThisBranch;
+  }
+}
+
+// Stores the lines that were changed by the commits from number `first` on.
+static void addSegments(const vector<Commit>& commits, size_t first, State& state) {
+  size_t count = commits.size() - first;
+  size_t pieceSize = max<size_t>(50, count / min<size_t>(500, THREADS * 8) + 1);
+  bool showProgress = count > 1000;
+  if (showProgress) fprintf(stderr, "Building the index...");
+  atomic<size_t> done{0};
+  mutex stateInUse;
+  parallel((count + pieceSize - 1) / pieceSize, [&](size_t piece) {
+    size_t start = first + piece * pieceSize, end = min(commits.size(), start + pieceSize);
+    vector<string> names;
+    for (size_t i = start; i < end; i++) names.push_back(commits[i].name());
+
+    auto segment = make_unique<SegmentWriter>();
+    size_t segmentStart = start, current = start;
+    auto save = [&] {
+      if (segment->textSize == 0) return;
+      string name = "segment-" + to_string(segmentStart);
+      size_t size = segment->save(name);
+      lock_guard<mutex> guard(stateInUse);
+      state.segments[name] = size;
+    };
+    readChanges(
+        names,
+        [&](size_t commit, const string& path) {
+          if (start + commit != current && segment->textSize > (64 << 20)) {
+            save();
+            segment = make_unique<SegmentWriter>();
+            segmentStart = start + commit;
+          }
+          current = start + commit;
+          segment->startFile(current, path);
+        },
+        [&](char sign, const string& text) { segment->addLine(sign, text); });
+    save();
+    done += end - start;
+    if (showProgress && isatty(2)) fprintf(stderr, "\rBuilding the index: %zu%% ", done * 100 / count);
+  });
+  if (showProgress) fprintf(stderr, isatty(2) ? "\rBuilding the index: done\n" : " done\n");
+}
+
+static void update(State& state, const string& view, const string& head, const set<string>& tips) {
+  // After a thousand small updates, or if something is wrong with the index, build it again.
+  auto small = count_if(state.segments.begin(), state.segments.end(), [](auto& s) { return s.second < 1 << 20; });
+  Index index;
+  if (state.view != view || small > 1000 || !load(state, index)) {
+    unlink("state");
+    state = State();
+    index = Index();
+  }
+  cleanUp(state);
+
+  vector<Commit> commits(index.commits.begin(), index.commits.end());
+  vector<Parent> parents(index.parents.begin(), index.parents.end());
+  addCommits(commits, parents, state.tips, head, tips);
+  addSegments(commits, index.commits.size(), state);
+
+  state.view = view;
+  state.head = head;
+  state.tips = tips;
+  state.commits = commits.size();
+  state.parents = parents.size();
+  state.updates++;
+  save(commitsFile(state), commits);
+  save(parentsFile(state), parents);
+  writeState(state);
+  cleanUp(state);
+}
+
+// Changes to the folder of the index, where all other commands run as well. This way, git doesn't look at the files
+// of the project, only at its history.
+static Index openIndex() {
+  bool succeeded;
+  vector<string> folders = gitLines("rev-parse --path-format=absolute --git-dir --git-common-dir 2>&1", &succeeded);
+  if (!succeeded) {
+    string error;
+    for (auto& line : folders) error += "\n" + line;
+    if (error.find("not a git repository") != string::npos)
+      stop("This folder isn't a git project. Go to one first, then try again.");
+    stop("git can't open this project:" + error);
+  }
+  string folder = folders[1] + "/git-ever";
+  mkdir(folder.c_str(), 0755);
+  if (chdir(folder.c_str())) stop("Can't write to " + folder);
+  setenv("GIT_DIR", folders[0].c_str(), 1);
+  setenv("GIT_ATTR_SOURCE", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", 1);  // an empty folder: no .gitattributes
+
+  vector<string> newest = gitLines("rev-list --no-walk=unsorted HEAD --branches --remotes --tags 2>/dev/null");
+  if (newest.empty()) stop("This branch has no commits yet.");
+  if (newest[0].size() != 40) stop("This project uses SHA-256 commit IDs, which aren't supported yet.");
+  string head = newest[0];
+  set<string> tips(newest.begin(), newest.end());
+
+  // These make git show old commits differently: a history that was only partly downloaded, and replaced commits.
+  string view = readFile("../shallow");
+  for (auto& line : gitLines("for-each-ref --format='%(refname) %(objectname)' refs/replace")) view += line + "\n";
+  view = to_string(hash<string>()(view));
+
+  int lock = open("lock", O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+  if (lock < 0) stop("Can't write to " + folder);
+  flock(lock, LOCK_EX);
+  Index index;
+  State state = readState();
+  if (state.view != view || state.head != head || state.tips != tips || !load(state, index)) {
+    if (!gitLines("config --get-regexp '(promisor|partialclone)$'").empty())
+      stop("This is a partial clone, so parts of its history are missing. Use a full clone.");
+    update(state, view, head, tips);
+    if (!load(state, index)) stop("Can't open the index in " + folder);
+  }
+  close(lock);  // from here on, the files can be replaced, but the ones we have open stay as they are
+  return index;
 }
